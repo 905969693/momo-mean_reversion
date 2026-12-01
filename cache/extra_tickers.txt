@@ -4,3 +4,4 @@ AUDUSD=X	股票
 LQD	股票
 IAT	股票
 EWY	股票
+EWJ	股票
