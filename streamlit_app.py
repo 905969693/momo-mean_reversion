@@ -17,7 +17,7 @@ from run_fx import portfolio_as_of, refresh_listed
 
 WINDOW = 30
 # build_book 返回字段有变时加 1，避免 st.cache_data 继续用旧结果。
-BOOK_CACHE_VERSION = 5
+BOOK_CACHE_VERSION = 6
 
 PNL_SPANS = {
     "1 个月": 21,
@@ -41,6 +41,51 @@ def _subset(frame, held_only):
     if held_only and "方向" in frame.columns:
         return frame[frame["方向"] != "空仓"]
     return frame
+
+
+
+def _render_regime(regime):
+    """在持仓页顶部展示当前相关体制，不做大改版。"""
+    if not regime:
+        return
+    asof = regime.get("asof") or "—"
+    z = regime.get("z")
+    s = regime.get("s")
+    spy = regime.get("spy")
+    sma = regime.get("spy_ma30")
+    below = regime.get("below_ma30")
+    cash = bool(regime.get("signal_cash"))
+    z_text = "—" if z is None or (isinstance(z, float) and not pd.notna(z)) else f"{float(z):.2f}"
+    s_text = "—" if s is None or (isinstance(s, float) and not pd.notna(s)) else f"{float(s):.3f}"
+    if spy is not None and sma is not None and pd.notna(spy) and pd.notna(sma):
+        cmp_text = f"{float(spy):.2f} {'<' if below else '≥'} {float(sma):.2f}"
+    else:
+        cmp_text = "—"
+    with st.container(horizontal=True):
+        st.metric("体制对齐", asof, help="最近一个已形成收盘信号的交易日。", border=True)
+        st.metric("s", s_text, border=True)
+        st.metric("Z", z_text, help="相关速度的 21 日变化相对此前 180 日的 Z。", border=True)
+        st.metric("SPY vs SMA30", cmp_text, border=True)
+        st.metric(
+            "收盘信号",
+            "risk off" if cash else "正常",
+            help="Z>1.25 且 SPY 严格低于 30 日均线时为 risk off，当日收盘确认。",
+            border=True,
+        )
+        st.metric(
+            "下一交易日",
+            "清空 long risk 多头" if cash else "不干预",
+            help="收盘信号在下一交易日生效。目前没有 short risk 名单，空头不清空。",
+            border=True,
+        )
+    flattened = regime.get("flattened") or []
+    ungated = regime.get("ungated_long_risk_longs") or []
+    if flattened:
+        st.caption("当前被相关体制清空的 long risk 多头：" + "、".join(flattened) + "。")
+    elif cash and not ungated:
+        st.caption("收盘信号为 risk off，但当前没有需要清空的 long risk 多头。")
+    elif ungated:
+        st.caption("当前 long risk 多头：" + "、".join(ungated) + "，相关体制未清空。")
 
 
 def _metrics(snapshot, changes):
@@ -310,6 +355,7 @@ st.title("组合持仓")
 st.caption(
     "每个品种一份等权资金，仓位在 -1 到 1，不加杠杆。"
     "主方法是背离或九转里下界中位数大于 0 的一侧，持有该信号自己的尖峰根数。"
+    "最外层在 risk off 时清空 long risk 多头，空头不动。"
     "收盘上的仓位从下一交易日开始计收益。"
 )
 
@@ -385,6 +431,8 @@ if book["book_date"]:
         quote_note = f" 部分品种的行情到 {book['latest_quote']}，没有单独往后推。"
     st.caption(f"持仓对齐到 {book['book_date']}。这是多数品种共同的最近交易日。{quote_note}")
 
+_render_regime(book.get("regime"))
+
 _metrics(snapshot, changes)
 
 with st.container(border=True):
@@ -415,7 +463,7 @@ with st.container(border=True):
         st.caption(
             f"{span_label}：{start} 至 {end}，{len(pnl_view)} 个交易日。"
             f"组合累计 {port_total:.1%}。{spy_note}"
-            "动量加上各标的主方法、品种等权、0 bps；SPY 为买入持有，所选区间起点都归一化为 1。"
+            "动量加上各标的主方法、品种等权、最外层相关体制门控、0 bps；SPY 为买入持有，所选区间起点都归一化为 1。"
         )
         _pnl_compare_chart(pnl_view)
         st.caption(

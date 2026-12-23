@@ -2,6 +2,7 @@ KBE	股票
 USDJPY=X	股票
 AUDUSD=X	股票
 LQD	股票
-IAT	股票
+KRE	股票
 EWY	股票
 EWJ	股票
+TLT	股票

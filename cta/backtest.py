@@ -12,6 +12,8 @@ from matplotlib import font_manager
 from cta.config import ANNUALIZATION
 
 _CJK = (
+    "Noto Sans CJK SC",
+    "Noto Serif CJK SC",
     "PingFang SC",
     "Heiti SC",
     "Songti SC",
