@@ -5,17 +5,18 @@ from pathlib import Path
 _REPO = Path(__file__).resolve().parents[1]
 
 def _tv_root():
-    """本地用 tradingview 项目；远程电脑上同一份代码在 /workspace/tradingview-like。"""
+    """本地用 tradingview 项目；自动发现同级目录或远程 /workspace/tradingview-like。"""
     env = os.environ.get("CTA_TV_ROOT")
     if env:
         return Path(env)
-    mac = Path("/Users/yanyunfeng/文稿/tradingview")
-    if (mac / "tradingview_realization_v2.py").is_file():
-        return mac
-    box = Path("/workspace/tradingview-like")
-    if (box / "tradingview_realization_v2.py").is_file():
-        return box
-    return mac
+    for candidate in (
+        _REPO.parent / "tradingview-like",
+        Path("/Users/yanyunfeng/文稿/tradingview"),
+        Path("/workspace/tradingview-like"),
+    ):
+        if (candidate / "tradingview_realization_v2.py").is_file():
+            return candidate
+    return Path("/Users/yanyunfeng/文稿/tradingview")
 
 TV_ROOT = _tv_root()
 _LOCAL_TV = TV_ROOT / "cache"

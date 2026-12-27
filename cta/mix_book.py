@@ -17,6 +17,13 @@ if str(ROOT) not in sys.path:
 from cta.config import CACHE_DIR  # noqa: E402
 from cta.backtest import combine_equal_risk, daily_pnl  # noqa: E402
 from cta.config import ANNUALIZATION  # noqa: E402
+from cta.corr_regime import (  # noqa: E402
+    apply_overlay,
+    flattened_names,
+    load_regime_daily,
+    long_risk_longs,
+    regime_status,
+)
 from cta.divergence_book import HOLD_DAYS, KBE_PRESET, _mode, primary_switch_position  # noqa: E402
 from cta.forecast import tsmom_forecast  # noqa: E402
 from run_fx import NAMES as FX_NAMES, default_preset, ensure_daily  # noqa: E402
@@ -83,13 +90,18 @@ def presets_for(members=None):
 
 
 def compute_sleeves(markets, presets, groups):
-    del groups
     weights = {}
     sources = {}
     closes = {}
     for ticker, daily in markets.items():
         forecast = tsmom_forecast(daily.Close).clip(-1, 1)
-        weight, source, method = primary_switch_position(daily, presets[ticker], forecast)
+        is_fx = (groups or {}).get(ticker) == "外汇" or str(ticker).upper().endswith(("=X", "_X"))
+        if is_fx:
+            weight = forecast
+            source = pd.Series(pd.NA, index=daily.index, dtype="object").mask(weight.notna(), "动量")
+            method = "仅动量（外汇）"
+        else:
+            weight, source, method = primary_switch_position(daily, presets[ticker], forecast)
         presets[ticker]["主方法"] = method
         weights[ticker] = weight
         sources[ticker] = source
@@ -369,6 +381,7 @@ def _empty_book(failed, names):
         "latest_quote": None,
         "names": names,
         "failed": failed,
+        "regime": None,
     }
 
 
@@ -395,7 +408,15 @@ def build_book(members=None, sessions=30):
         return _empty_book(failed, len(presets))
     live_presets = {ticker: presets[ticker] for ticker in markets}
     live_groups = {ticker: groups[ticker] for ticker in markets}
-    weights, sources, closes = compute_sleeves(markets, live_presets, live_groups)
+    raw_weights, raw_sources, closes = compute_sleeves(markets, live_presets, live_groups)
+    regime = None
+    weights, sources = raw_weights, raw_sources
+    try:
+        regime_daily = load_regime_daily(refresh_tail=True)
+        weights, sources = apply_overlay(raw_weights, raw_sources, regime_daily["signal_cash"])
+        regime = regime_status(regime_daily)
+    except Exception as exc:
+        failed.append(f"相关体制：{exc}")
     try:
         day = book_date_of(weights)
     except RuntimeError:
@@ -405,6 +426,10 @@ def build_book(members=None, sessions=30):
     changes = change_table(weights, sources, live_groups, day, sessions=sessions)
     exposure = exposure_table(weights, day, sessions=sessions)
     pnl_returns = pnl_returns_table(weights, markets)
+    if regime is not None:
+        regime = dict(regime)
+        regime["flattened"] = flattened_names(raw_weights, weights, day)
+        regime["ungated_long_risk_longs"] = long_risk_longs(raw_weights, day)
     gross = float(snap["组合权重"].abs().sum()) if not snap.empty else 0.0
     if gross > 1.0 + 1e-6:
         raise RuntimeError(f"组合总敞口 {gross:.2%} 超过 100%，需要杠杆")
@@ -420,4 +445,5 @@ def build_book(members=None, sessions=30):
         "latest_quote": pd.Timestamp(latest).date().isoformat(),
         "names": len(presets),
         "failed": failed,
+        "regime": regime,
     }
