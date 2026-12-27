@@ -27,17 +27,18 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from cta.corr_regime import flattened_names, long_risk_longs, regime_status  # noqa: E402
+from cta.corr_regime import load_regime_daily, long_risk_longs, regime_status  # noqa: E402
 from cta.mix_book import build_book, slice_pnl_history  # noqa: E402
 from cta.universe import listed_members  # noqa: E402
 from cta.sized_book import (  # noqa: E402
     N_SLEEVES,
     TICKERS_14,
-    apply_cta_regime,
     build_snapshot,
     build_trades,
+    engine_flattened_names,
     ensure_group_labels,
     equal_weight_snapshot_weights,
+    leverage_summary,
     load_sized_books,
     pnl_from_weights,
     positions_to_frames,
@@ -58,14 +59,34 @@ TEXT = "#F1F5F9"
 MUTED = "#94A3B8"
 PORT_COLOR = "#34D399"
 SPY_COLOR = "#60A5FA"
-FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+FONT_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+)
+FONT_FAMILIES = (
+    "Noto Sans CJK SC",
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Heiti SC",
+    "SimHei",
+    "Microsoft YaHei",
+    "DejaVu Sans",
+)
 
 TRADE_DAYS = 5
 PNL_DAYS = 252
 
 
 def _font_prop(size=11, weight="regular"):
-    return fm.FontProperties(fname=FONT, size=size, weight=weight)
+    for path in FONT_CANDIDATES:
+        if Path(path).is_file():
+            return fm.FontProperties(fname=path, size=size, weight=weight)
+    available = {font.name for font in fm.fontManager.ttflist}
+    for family in FONT_FAMILIES:
+        if family in available:
+            return fm.FontProperties(family=family, size=size, weight=weight)
+    return fm.FontProperties(size=size, weight=weight)
 
 
 def _fmt_pct(value, digits=1):
@@ -142,20 +163,19 @@ def main():
     book_date, ends, lagging = pick_book_date(books, TICKERS_14)
     print(f"持仓对齐日 {book_date.date()}；落后: {lagging or '无'}", flush=True)
 
-    print(f"跑 L2 sizing（无 net scale、无 PS regime，袖子 E/{N_SLEEVES}）…", flush=True)
-    books, sim = run_sizing(books=books, tickers=TICKERS_14)
-    frames = positions_to_frames(sim, books, TICKERS_14)
+    print("加载 CTA 相关体制（固定 LONG_RISK，内置于 sizing 引擎）…", flush=True)
+    regime_daily = load_regime_daily(refresh_tail=False)
 
-    src_frame = frames["source"].copy()
-    for t in src_frame.columns:
-        src_frame[t] = src_frame[t].map(
-            lambda x: {"cta": "动量", "div": "背离", "nine": "九转"}.get(str(x), x)
-        )
-
-    print("叠加 CTA 相关体制…", flush=True)
-    gated_w, gated_s, regime_daily = apply_cta_regime(
-        frames["weights"], src_frame, refresh_tail=False
+    print(f"跑 L2 sizing（net_scale=None、引擎内置相关体制，袖子 E/{N_SLEEVES}）…", flush=True)
+    books, sim = run_sizing(
+        books=books,
+        tickers=TICKERS_14,
+        regime_daily=regime_daily,
+        use_corr_regime=True,
     )
+    frames = positions_to_frames(sim, books, TICKERS_14)
+    gated_w = frames["weights"]
+    gated_s = frames["report_source"]
 
     day = pd.Timestamp(book_date)
     snap = build_snapshot(frames, gated_w, gated_s, day, groups)
@@ -170,16 +190,18 @@ def main():
         sub["收盘日"] = last.date().isoformat()
         snap = pd.concat([snap, sub], ignore_index=True)
 
-    flat_names = flattened_names(frames["weights"], gated_w, day)
-    ungated_longs = long_risk_longs(frames["weights"], day)
+    flat_names = engine_flattened_names(frames, day)
+    ungated_longs = long_risk_longs(gated_w, day)
     status = regime_status(regime_daily)
 
     trades = build_trades(gated_w, gated_s, frames, groups, last_n_sessions=TRADE_DAYS)
 
-    returns = pnl_from_weights(gated_w, books, TICKERS_14)
+    returns = pnl_from_weights(gated_w, books, TICKERS_14, cost_bps=0.0)
+    returns_5bps = pnl_from_weights(gated_w, books, TICKERS_14, cost_bps=5.0)
     spy_close = books["SPY"]["daily"]["Close"].astype(float)
     spy_close.index = pd.to_datetime(spy_close.index)
     pnl_view = slice_nav(returns, spy_close, trading_days=PNL_DAYS)
+    pnl_view_5bps = slice_nav(returns_5bps, spy_close, trading_days=PNL_DAYS)
 
     print("计算原来日报的等权组合（未加 sizing）近 1 年净值…", flush=True)
     ew_book, ew_view = equal_weight_1y(PNL_DAYS)
@@ -214,14 +236,12 @@ def main():
     trades.to_csv(TRADES_PATH, index=False)
     compare.to_csv(COMPARE_PATH, index=False)
 
-    if snap.empty:
-        net = long = short = 0.0
-        held = 0
-    else:
-        net = float(snap["组合权重"].sum())
-        long = float(snap["组合权重"].clip(lower=0).sum())
-        short = float(snap["组合权重"].clip(upper=0).sum())
-        held = int((snap["方向"] != "flat").sum())
+    lev = leverage_summary(snap)
+    net = lev["net"]
+    long = lev["long"]
+    short = lev["short"]
+    gross = lev["gross"]
+    held = 0 if snap.empty else int((snap["方向"] != "flat").sum())
 
     holding_lines = []
     for _, row in snap.iterrows():
@@ -249,12 +269,14 @@ def main():
 
     chart_path = None
     start = end = None
-    port_total = spy_total = eq_total = None
+    port_total = port_total_5bps = spy_total = eq_total = None
     ew_span = None
     if pnl_view is not None and not pnl_view.empty:
         start = pd.Timestamp(pnl_view["日期"].iloc[0]).date().isoformat()
         end = pd.Timestamp(pnl_view["日期"].iloc[-1]).date().isoformat()
         port_total = float(pnl_view["净值"].iloc[-1] - 1.0)
+        if pnl_view_5bps is not None and not pnl_view_5bps.empty:
+            port_total_5bps = float(pnl_view_5bps["净值"].iloc[-1] - 1.0)
         spy_total = (
             float(pnl_view["SPY"].iloc[-1] - 1.0)
             if pnl_view["SPY"].notna().any()
@@ -269,14 +291,15 @@ def main():
                 len(ew_view),
                 float(ew_view["净值"].iloc[-1] - 1.0),
             )
+        cost_note = f"（扣 5 bps 约 {_fmt_pct(port_total_5bps)}）" if port_total_5bps is not None else ""
         caption = (
             f"近 1 年：{start} 至 {end}，{len(pnl_view)} 个交易日，"
             f"组合（等权，未加 sizing）累计 {_fmt_pct(eq_total)}，"
-            f"组合（sizing）累计 {_fmt_pct(port_total)}，"
+            f"组合（sizing）累计 {_fmt_pct(port_total)}{cost_note}，"
             f"SPY 同期 {_fmt_pct(spy_total)}。"
             "等权：品种等权、切换策略、0 bps、已叠相关体制；"
-            f"sizing：{len(TICKERS_14)} 品种、袖子 E/{N_SLEEVES}、L2（1%/N、0.5N 加仓最多 4、2N 止损），"
-            "再叠相关体制。三条线在区间起点都归一为 1。"
+            f"sizing：{len(TICKERS_14)} 品种、袖子 E/{N_SLEEVES}、L2（1%/N、0.5N 加仓最多 4、2N 止损）、"
+            "引擎内置相关体制、net_scale=None。三条线在区间起点都归一为 1。"
         )
         stem = f"pnl_1y_sized_compare_{end.replace('-', '')}"
         chart_path = OUT_DIR / f"{stem}.png"
@@ -306,12 +329,12 @@ def main():
 
     risk_off = bool(status.get("signal_cash"))
     regime_line = (
-        f"相关体制：signal_end={status.get('signal_end')}，"
+        f"相关体制（引擎内置）：signal_end={status.get('signal_end')}，"
         f"当日 risk off={'是' if risk_off else '否'}，"
         f"Z={status.get('z')}，SPY<SMA30={status.get('below_ma30')}。"
     )
     if flat_names:
-        regime_line += f" 本层清空多头：{'、'.join(flat_names)}。"
+        regime_line += f" 本层清空/拦截多头：{'、'.join(flat_names)}。"
     elif ungated_longs:
         regime_line += (
             " long-risk 多头未被清（非 risk off 或未触发）："
@@ -331,18 +354,24 @@ def main():
 
     lines = [
         f"CTA 组合日报 · sizing（持仓对齐到 {day.date().isoformat()}，袖子 E/{N_SLEEVES}）",
-        f"净敞口 {_fmt_pct(net)}，多头 {_fmt_pct(long)}，空头 {_fmt_pct(short)}，"
-        f"有仓 {held} / {len(snap)}。",
-        regime_line,
-        "",
-        "当前持仓（sizing 后）：",
-        *holding_lines,
-        "",
-        f"最近 {TRADE_DAYS} 个美股交易日的调仓：",
-        *trade_lines,
-        "",
-        caption,
+        f"净敞口 {_fmt_pct(net)}（|净|/E={lev['abs_net']:.2f}x），总敞口 {_fmt_pct(gross)}（Gross/E={gross:.2f}x），"
+        f"多头 {_fmt_pct(long)}，空头 {_fmt_pct(short)}，有仓 {held} / {len(snap)}。",
     ]
+    if lev["alert_text"]:
+        lines.append(lev["alert_text"])
+    lines.extend(
+        [
+            regime_line,
+            "",
+            "当前持仓（sizing 后）：",
+            *holding_lines,
+            "",
+            f"最近 {TRADE_DAYS} 个美股交易日的调仓：",
+            *trade_lines,
+            "",
+            caption,
+        ]
+    )
     if lagging:
         lines.append(
             "外汇/落后品种用各自最新收盘，未把缺失日当成新信号："
@@ -354,7 +383,7 @@ def main():
             + "；".join(dir_diffs)
         )
     lines.append(
-        "对照：等权日报按品种 ±1/有信号数；本报告为 L2 单位仓位换算的权益占比，再叠相关体制。"
+        "对照：等权日报按品种 ±1/有信号数；本报告为 L2 单位仓位（引擎内置相关体制、net_scale=None）。"
     )
 
     summary = "\n".join(lines) + "\n"
@@ -371,6 +400,10 @@ def main():
         {
             "book_date": day.date().isoformat(),
             "net": net,
+            "gross": gross,
+            "abs_net": lev["abs_net"],
+            "gross_alert": lev["gross_alert"],
+            "net_alert": lev["net_alert"],
             "long": long,
             "short": short,
             "held": held,
@@ -379,6 +412,7 @@ def main():
             "pnl_start": start,
             "pnl_end": end,
             "port_total": port_total,
+            "port_total_5bps": port_total_5bps,
             "eq_total": eq_total,
             "ew_span": ew_span,
             "spy_total": spy_total,

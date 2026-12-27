@@ -1,6 +1,6 @@
 KBE	股票
-USDJPY=X	股票
-AUDUSD=X	股票
+USDJPY=X	外汇
+AUDUSD=X	外汇
 LQD	股票
 KRE	股票
 EWY	股票

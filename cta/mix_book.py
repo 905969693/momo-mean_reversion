@@ -90,13 +90,18 @@ def presets_for(members=None):
 
 
 def compute_sleeves(markets, presets, groups):
-    del groups
     weights = {}
     sources = {}
     closes = {}
     for ticker, daily in markets.items():
         forecast = tsmom_forecast(daily.Close).clip(-1, 1)
-        weight, source, method = primary_switch_position(daily, presets[ticker], forecast)
+        is_fx = (groups or {}).get(ticker) == "外汇" or str(ticker).upper().endswith(("=X", "_X"))
+        if is_fx:
+            weight = forecast
+            source = pd.Series(pd.NA, index=daily.index, dtype="object").mask(weight.notna(), "动量")
+            method = "仅动量（外汇）"
+        else:
+            weight, source, method = primary_switch_position(daily, presets[ticker], forecast)
         presets[ticker]["主方法"] = method
         weights[ticker] = weight
         sources[ticker] = source

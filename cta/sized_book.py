@@ -1,10 +1,12 @@
-"""把 Position-Sizing L2 接到 CTA 日报：方向跟 momo，仓位跟 sizing，再叠相关体制。
+"""把 Position-Sizing L2 接到 CTA 日报：方向跟 momo，仓位跟 sizing，相关体制直接内置于引擎。
 
-不改 Position-Sizing 仓库文件；运行时把 SOXX/KRE 注入 GROUP。
-不截 SAMPLE_END；算到缓存最新收盘。不用 net scale、不用 PS 自带 regime。
+不改 Position-Sizing 仓库文件结构；运行时把 SOXX/KRE 注入 GROUP。
+不截 SAMPLE_END；算到缓存最新收盘。保持 net_scale=None（日报显式告警杠杆），
+用固定 LONG_RISK 名单在引擎内部做 risk-off 平多/拦多，解除后从 1 单位重新起步。
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -12,7 +14,22 @@ import numpy as np
 import pandas as pd
 
 CTA_ROOT = Path(__file__).resolve().parents[1]
-PS_ROOT = Path("/workspace/Position-Sizing")
+
+
+def _resolve_ps_root() -> Path:
+    env = os.environ.get("POSITION_SIZING_ROOT")
+    if env:
+        return Path(env)
+    for candidate in (
+        CTA_ROOT.parent / "Position-Sizing",
+        Path("/workspace/Position-Sizing"),
+    ):
+        if (candidate / "engine.py").is_file():
+            return candidate
+    return Path("/workspace/Position-Sizing")
+
+
+PS_ROOT = _resolve_ps_root()
 for p in (str(PS_ROOT), str(CTA_ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
@@ -50,8 +67,10 @@ from signals import load_universe  # noqa: E402
 from cta.backtest import daily_pnl  # noqa: E402
 from cta.corr_regime import (  # noqa: E402
     LONG_RISK,
+    SHORT_RISK,
     SOURCE_LABEL,
     apply_overlay,
+    build_engine_regime,
     flattened_names,
     load_regime_daily,
     long_risk_longs,
@@ -66,17 +85,22 @@ SRC_ENGINE = {
     "div": "背离",
     "nine": "九转",
 }
+GROSS_LEVERAGE_WARN = 1.5
+NET_LEVERAGE_WARN = 1.0
 
 
-def ensure_group_labels():
-    """保证 PS GROUP 含日报名单；返回 (ticker, group) 列表。"""
+def ensure_group_labels(tickers=None):
+    """保证 PS GROUP 含日报名单；外汇强制归为外汇（只做动量）。返回 (ticker, group) 列表。"""
+    names = list(tickers) if tickers is not None else list(TICKERS_14)
     members = listed_members()
     by_list = dict(members)
     out = []
-    for t in TICKERS_14:
-        g = by_list.get(t) or ps_params.GROUP.get(t) or "股票"
-        if t.endswith("=X") and t not in by_list:
-            g = ps_params.GROUP.get(t, "外汇")
+    for t in names:
+        upper = str(t).upper()
+        if upper.endswith("=X") or upper.endswith("_X") or t in ps_params.FX:
+            g = "外汇"
+        else:
+            g = by_list.get(t) or ps_params.GROUP.get(t) or "股票"
         ps_params.GROUP[t] = g if g in ("股票", "商品", "外汇") else "股票"
         out.append((t, ps_params.GROUP[t]))
     return out
@@ -84,21 +108,40 @@ def ensure_group_labels():
 
 def load_sized_books(tickers=None):
     names = list(tickers) if tickers is not None else list(TICKERS_14)
-    ensure_group_labels()
+    ensure_group_labels(names)
     return load_universe(names)
 
 
-def run_sizing(books=None, tickers=None, initial_equity=None):
-    """L2 未加：无 net scale、无 PS regime。袖子 E/N_SLEEVES。"""
+def run_sizing(
+    books=None,
+    tickers=None,
+    initial_equity=None,
+    regime_daily=None,
+    use_corr_regime: bool = True,
+    long_risk=LONG_RISK,
+    short_risk=SHORT_RISK,
+):
+    """L2 sizing（net_scale=None，袖子 E/N_SLEEVES），默认把 LONG_RISK 相关体制内置进引擎。"""
     names = list(tickers) if tickers is not None else list(TICKERS_14)
     if books is None:
         books = load_sized_books(names)
+    engine_regime = None
+    if use_corr_regime:
+        if regime_daily is None:
+            regime_daily = load_regime_daily(refresh_tail=False)
+        union_dates = sorted({pd.Timestamp(ts) for name in names for ts in books[name]["index"]})
+        engine_regime = build_engine_regime(
+            regime_daily,
+            union_dates,
+            long_risk=long_risk,
+            short_risk=short_risk,
+        )
     kw = dict(
         layer=2,
         tickers=names,
-        n_tickers=N_SLEEVES,
+        n_tickers=len(names) if tickers is not None else N_SLEEVES,
         net_scale=None,
-        regime=None,
+        regime=engine_regime,
     )
     if initial_equity is not None:
         kw["initial_equity"] = float(initial_equity)
@@ -113,7 +156,7 @@ def _signed_weight(shares, close, equity):
 
 
 def positions_to_frames(sim, books, tickers=None):
-    """从 simulate 的 positions 透视出权重/股数/单位/来源/收盘。"""
+    """从 simulate 的 positions 透视出权重/股数/单位/来源/收盘/体制拦截状态。"""
     names = list(tickers) if tickers is not None else list(TICKERS_14)
     pos = sim["position"].copy()
     if pos is None or pos.empty:
@@ -124,9 +167,12 @@ def positions_to_frames(sim, books, tickers=None):
             "units": empty,
             "trade_dir": empty,
             "source": empty,
+            "report_source": empty,
             "close": empty,
             "n": empty,
             "action": empty,
+            "regime_forbidden": empty,
+            "applied_risk_off": empty,
             "equity": pd.Series(dtype=float),
             "momo_dir": empty,
             "momo_source": empty,
@@ -136,6 +182,8 @@ def positions_to_frames(sim, books, tickers=None):
     pos = pos.sort_values(["date", "ticker"]).drop_duplicates(["date", "ticker"], keep="last")
 
     def pivot(col, fill=None):
+        if col not in pos.columns:
+            return pd.DataFrame(index=sorted(pos["date"].unique()), columns=names)
         wide = pos.pivot(index="date", columns="ticker", values=col)
         wide = wide.reindex(columns=names)
         if fill is not None:
@@ -150,6 +198,8 @@ def positions_to_frames(sim, books, tickers=None):
     source = pivot("source")
     action = pivot("action")
     n_atr = pivot("n")
+    regime_forbidden = pivot("regime_forbidden")
+    applied_risk_off = pivot("applied_risk_off")
     equity = (
         pos.drop_duplicates("date", keep="last")
         .set_index("date")["equity"]
@@ -181,15 +231,38 @@ def positions_to_frames(sim, books, tickers=None):
         momo_dir[t] = s_w.reindex(shares.index)
         momo_source[t] = s_s.reindex(shares.index)
 
+    # 报告用来源矩阵（含引擎内置 corr regime 平多/拦仓标记）
+    report_source = pd.DataFrame(index=shares.index, columns=names, dtype=object)
+    for t in names:
+        for dt in shares.index:
+            if pd.isna(shares.at[dt, t]):
+                report_source.at[dt, t] = np.nan
+                continue
+            act = str(action.at[dt, t] or "") if pd.notna(action.at[dt, t]) else ""
+            forb = regime_forbidden.at[dt, t] if t in regime_forbidden.columns else 0
+            td = trade_dir.at[dt, t] if t in trade_dir.columns else 0
+            md = momo_dir.at[dt, t] if t in momo_dir.columns else np.nan
+            raw_s = source.at[dt, t] if t in source.columns else ""
+            ms = momo_source.at[dt, t] if t in momo_source.columns else None
+            if act in ("regime平多", "regime平空", "regime拦开仓") or (
+                pd.notna(forb) and int(forb) == 1 and (pd.isna(td) or int(td) == 0) and pd.notna(md) and float(md) > 0
+            ):
+                report_source.at[dt, t] = SOURCE_LABEL
+            else:
+                report_source.at[dt, t] = _map_engine_source(raw_s, ms, td, md, act)
+
     return {
         "weights": weights.astype(float),
         "shares": shares.astype(float),
         "units": units.astype(float),
         "trade_dir": trade_dir.astype(float),
         "source": source,
+        "report_source": report_source,
         "close": close.astype(float),
         "n": n_atr.astype(float),
         "action": action,
+        "regime_forbidden": regime_forbidden.astype(float),
+        "applied_risk_off": applied_risk_off,
         "equity": equity,
         "momo_dir": momo_dir.astype(float),
         "momo_source": momo_source,
@@ -197,7 +270,7 @@ def positions_to_frames(sim, books, tickers=None):
 
 
 def apply_cta_regime(weight_frame, source_frame, refresh_tail=False):
-    """先 sizing，再在 risk-off 日把 LONG_RISK 多头打成 flat。"""
+    """兼容旧接口：若外部仍调用事后叠加则继续可用；主流程已迁入 run_sizing() 引擎内部。"""
     regime_daily = load_regime_daily(refresh_tail=refresh_tail)
     gated_w, gated_s = apply_overlay(
         weight_frame, source_frame, regime_daily["signal_cash"], long_risk=LONG_RISK
@@ -205,15 +278,82 @@ def apply_cta_regime(weight_frame, source_frame, refresh_tail=False):
     return gated_w, gated_s, regime_daily
 
 
+def engine_flattened_names(frames, day, long_risk=LONG_RISK):
+    """在 day 这一收盘，引擎内置 corr-regime 清空或拦住多头的 long_risk 标的。"""
+    day = pd.Timestamp(day)
+    names = []
+    if frames["weights"].empty or day not in frames["weights"].index:
+        return names
+    for ticker in long_risk:
+        if ticker not in frames["weights"].columns:
+            continue
+        act = str(frames["action"].at[day, ticker] or "") if pd.notna(frames["action"].at[day, ticker]) else ""
+        forb = frames["regime_forbidden"].at[day, ticker] if ticker in frames["regime_forbidden"].columns else 0
+        td = frames["trade_dir"].at[day, ticker] if ticker in frames["trade_dir"].columns else 0
+        md = frames["momo_dir"].at[day, ticker] if ticker in frames["momo_dir"].columns else np.nan
+        if act in ("regime平多", "regime拦开仓") or (
+            pd.notna(forb) and int(forb) == 1 and (pd.isna(td) or int(td) == 0) and pd.notna(md) and float(md) > 0
+        ):
+            names.append(ticker)
+    return names
+
+
+def leverage_summary(
+    snap: pd.DataFrame,
+    gross_warn: float = GROSS_LEVERAGE_WARN,
+    net_warn: float = NET_LEVERAGE_WARN,
+) -> dict:
+    """汇总当前快照的敞口与杠杆告警（net_scale=None 时显式提示）。"""
+    if snap is None or snap.empty:
+        return {
+            "net": 0.0,
+            "long": 0.0,
+            "short": 0.0,
+            "gross": 0.0,
+            "abs_net": 0.0,
+            "gross_alert": False,
+            "net_alert": False,
+            "alert_text": None,
+        }
+    w = snap["组合权重"].astype(float)
+    net = float(w.sum())
+    long_exp = float(w.clip(lower=0).sum())
+    short_exp = float(w.clip(upper=0).sum())
+    gross = float(w.abs().sum())
+    abs_net = abs(net)
+    gross_alert = gross > float(gross_warn)
+    net_alert = abs_net > float(net_warn)
+    reasons = []
+    if gross_alert:
+        reasons.append(f"总敞口/权益 {gross:.2f}x > {gross_warn:.2f}x")
+    if net_alert:
+        reasons.append(f"|净敞口|/权益 {abs_net:.2f}x > {net_warn:.2f}x")
+    alert_text = (
+        f"⚠️ 杠杆告警：{'，'.join(reasons)}（当前 net_scale=None 无上限，实盘下单前请核对保证金与风险预算）。"
+        if reasons
+        else None
+    )
+    return {
+        "net": net,
+        "long": long_exp,
+        "short": short_exp,
+        "gross": gross,
+        "abs_net": abs_net,
+        "gross_alert": gross_alert,
+        "net_alert": net_alert,
+        "alert_text": alert_text,
+    }
+
+
 def _map_engine_source(raw, momo_src, trade_dir, momo_d, action):
     """报告用来源标签。"""
-    if str(raw) == SOURCE_LABEL:
+    act = str(action or "")
+    if str(raw) == SOURCE_LABEL or act.startswith("regime"):
         return SOURCE_LABEL
     td = int(trade_dir) if pd.notna(trade_dir) else 0
     md = None
     if pd.notna(momo_d):
         md = int(np.sign(momo_d)) if momo_d != 0 else 0
-    act = str(action or "")
     if td == 0:
         if "止损" in act or (md is not None and md != 0):
             # 有 momo 方向却 sizing flat：通常是止损后同向锁，或当日止损
@@ -229,7 +369,7 @@ def _map_engine_source(raw, momo_src, trade_dir, momo_d, action):
         # 背离止损后回到 CTA：引擎 source=cta，但与 momo 覆盖方向可能不同
         if key == "cta" and isinstance(momo_src, str) and momo_src not in ("动量", "", "None"):
             if md is not None and td != 0 and md != td:
-                return f"动量（覆盖止损后）"
+                return "动量（覆盖止损后）"
         return SRC_ENGINE[key]
     if isinstance(momo_src, str) and momo_src:
         return momo_src

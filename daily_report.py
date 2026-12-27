@@ -34,11 +34,31 @@ TEXT = "#F1F5F9"
 MUTED = "#94A3B8"
 PORT_COLOR = "#34D399"
 SPY_COLOR = "#60A5FA"
-FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+FONT_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+)
+FONT_FAMILIES = (
+    "Noto Sans CJK SC",
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Heiti SC",
+    "SimHei",
+    "Microsoft YaHei",
+    "DejaVu Sans",
+)
 
 
 def _font_prop(size=11, weight="regular"):
-    return fm.FontProperties(fname=FONT, size=size, weight=weight)
+    for path in FONT_CANDIDATES:
+        if Path(path).is_file():
+            return fm.FontProperties(fname=path, size=size, weight=weight)
+    available = {font.name for font in fm.fontManager.ttflist}
+    for family in FONT_FAMILIES:
+        if family in available:
+            return fm.FontProperties(family=family, size=size, weight=weight)
+    return fm.FontProperties(size=size, weight=weight)
 
 
 def refresh_members(tickers):

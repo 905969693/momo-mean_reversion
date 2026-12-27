@@ -406,7 +406,7 @@ def run():
         f"结束 {window_meta['end']}，{window_meta['n']} 个交易日。"
     )
     lines.append(
-        "规则：最外层在 risk off 时把 EWY/KBE/LQD/IAT/SPY/SOXX/GLD/SLV 的多头仓位置 0；"
+        f"规则：最外层在 risk off 时把 {'/'.join(LONG_RISK)} 的多头仓位置 0；"
         "目前没有 short risk，空头不清空。0 仍占等权格子，其余品种不向上再分配。"
         "信号收盘确认，因 daily_pnl 已滞后一根，叠加用未移位的 signal_cash。"
     )

@@ -123,4 +123,24 @@ def test_zero_weight_keeps_slot_and_missing_signal_does_not_flatten():
 
 
 def test_long_risk_constant_matches_user_list():
-    assert LONG_RISK == ("EWY", "KBE", "LQD", "IAT", "SPY", "SOXX", "GLD", "SLV")
+    assert LONG_RISK == ("EWY", "KBE", "LQD", "KRE", "EWJ", "SPY", "SOXX", "GLD", "SLV")
+    assert "IAT" not in LONG_RISK
+    assert "KRE" in LONG_RISK
+    assert "EWJ" in LONG_RISK
+
+
+def test_build_engine_regime_preserves_unshifted_close_signal():
+    from cta.corr_regime import build_engine_regime
+
+    spy_days = pd.DatetimeIndex(["2025-01-02", "2025-01-03", "2025-01-06"])
+    # Include an intermediate Sunday/holiday FX date (2025-01-05)
+    union_days = pd.DatetimeIndex(["2025-01-02", "2025-01-03", "2025-01-05", "2025-01-06"])
+    regime_daily = pd.DataFrame({"signal_cash": [False, True, False]}, index=spy_days)
+    eng = build_engine_regime(regime_daily, union_days)
+    sig = eng["signal_union"]
+    assert bool(sig.loc[pd.Timestamp("2025-01-02")]) is False
+    assert bool(sig.loc[pd.Timestamp("2025-01-03")]) is True
+    # Holiday FX day inherits most recent confirmed close (2025-01-03 -> True)
+    assert bool(sig.loc[pd.Timestamp("2025-01-05")]) is True
+    assert bool(sig.loc[pd.Timestamp("2025-01-06")]) is False
+    assert "KRE" in eng["long_risk"] and "EWJ" in eng["long_risk"]

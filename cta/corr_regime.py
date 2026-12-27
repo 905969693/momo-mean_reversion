@@ -9,6 +9,7 @@ cta.backtest.daily_pnl 已经对权重做了 shift(1)：t 日收盘权重赚 t�
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -16,7 +17,22 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
-SPY_Z_SRC = Path("/workspace/spy-z125-sma30/src")
+
+
+def _resolve_spy_z_src() -> Path:
+    env = os.environ.get("SPY_Z_SRC")
+    if env:
+        return Path(env)
+    for candidate in (
+        ROOT.parent / "spy-z125-sma30" / "src",
+        Path("/workspace/spy-z125-sma30/src"),
+    ):
+        if (candidate / "spy_z125_sma30").is_dir():
+            return candidate
+    return Path("/workspace/spy-z125-sma30/src")
+
+
+SPY_Z_SRC = _resolve_spy_z_src()
 if str(SPY_Z_SRC) not in sys.path:
     sys.path.insert(0, str(SPY_Z_SRC))
 
@@ -29,8 +45,8 @@ from spy_z125_sma30.data import load_close_csv  # noqa: E402
 from spy_z125_sma30.rule import compute_rule  # noqa: E402
 from spy_z125_sma30.signal import latest_signal  # noqa: E402
 
-# 用户给定的 long risk 名单。目前没有 short risk，空头一律不因本层清空。
-LONG_RISK = ("EWY", "KBE", "LQD", "IAT", "SPY", "SOXX", "GLD", "SLV")
+# 用户给定的 long risk 名单（2026-12-27：IAT 换为 KRE，加入 EWJ）。目前没有 short risk，空头一律不因本层清空。
+LONG_RISK = ("EWY", "KBE", "LQD", "KRE", "EWJ", "SPY", "SOXX", "GLD", "SLV")
 SHORT_RISK = ()
 SOURCE_LABEL = "corr regime"
 NEEDED = (*BASKET, "BIL")
@@ -78,18 +94,23 @@ def _local_close(name: str) -> pd.Series | None:
     return _load_series(path, name)
 
 
-def _append_newer(base: pd.Series, ext: pd.Series | None) -> pd.Series:
+def _append_newer(base: pd.Series | None, ext: pd.Series | None) -> pd.Series | None:
     """保留 base 的全部历史，只拼接严格更晚的日期。
 
     若官方最后一日也出现在 ext 里，用该日收盘把随后价格接到官方水平上，
     避免复权口径不一致造成拼接日出现虚假收益。
     """
+    if base is None:
+        if ext is None:
+            return None
+        cleaned = pd.to_numeric(ext, errors="coerce").dropna().sort_index()
+        return cleaned if not cleaned.empty else None
     base = pd.to_numeric(base, errors="coerce").dropna().sort_index()
     if ext is None:
         return base
     ext = pd.to_numeric(ext, errors="coerce").dropna().sort_index()
     if ext.empty or base.empty:
-        return base
+        return base if not base.empty else ext
     last = base.index[-1]
     tail = ext.loc[ext.index > last]
     if tail.empty:
@@ -135,27 +156,47 @@ def _write_local(name: str, series: pd.Series) -> Path:
 
 
 def load_regime_prices(refresh_tail: bool = True) -> pd.DataFrame:
-    """先读正式只读缓存，再把更新的日期补进 CTA 本地缓存。"""
+    """先读正式只读缓存（存在时），再合并本地/共享缓存，必要时补尾并写入 CTA 本地缓存。"""
     frames: dict[str, pd.Series] = {}
-    official_ends: dict[str, pd.Timestamp] = {}
+    official_ends: dict[str, pd.Timestamp | None] = {}
     for name in NEEDED:
-        official = _load_series(_official_path(name), name)
-        official_ends[name] = official.dropna().index[-1]
-        series = _append_newer(official, _local_close(name))
+        off_path = _official_path(name)
+        series: pd.Series | None = None
+        if off_path.is_file():
+            official = _load_series(off_path, name)
+            official_ends[name] = official.dropna().index[-1]
+            series = official
+        else:
+            official_ends[name] = None
+        series = _append_newer(series, _local_close(name))
         series = _append_newer(series, _tv_close(name))
-        frames[name] = series
+        if series is not None and not series.empty:
+            frames[name] = series.rename(name)
     if refresh_tail:
-        target = max(series.index[-1] for series in frames.values())
-        for name, series in list(frames.items()):
-            # 某一腿落后于篮子里已有的最新日期时再下载，只补更晚的日期。
-            if series.index[-1] >= target and series.index[-1] > official_ends[name]:
+        target = max((s.index[-1] for s in frames.values()), default=None)
+        for name in NEEDED:
+            series = frames.get(name)
+            off_end = official_ends[name]
+            if (
+                series is not None
+                and target is not None
+                and series.index[-1] >= target
+                and (off_end is None or series.index[-1] > off_end)
+            ):
                 continue
             try:
-                frames[name] = _append_newer(series, _download_close(name))
+                downloaded = _download_close(name)
+                merged = _append_newer(series, downloaded)
+                if merged is not None and not merged.empty:
+                    frames[name] = merged.rename(name)
             except Exception:
                 pass
+    missing = [name for name in BASKET if name not in frames]
+    if missing:
+        raise FileNotFoundError(f"缺少相关体制篮子价格缓存：{', '.join(missing)}")
     for name, series in frames.items():
-        if series.index[-1] > official_ends[name]:
+        off_end = official_ends[name]
+        if off_end is None or series.index[-1] > off_end:
             _write_local(name, series)
     return pd.concat(frames, axis=1, sort=False).sort_index()
 
@@ -164,6 +205,31 @@ def load_regime_daily(refresh_tail: bool = True) -> pd.DataFrame:
     """完整历史的冻结规则日序列，含窗口开始之前的预热。"""
     prices = load_regime_prices(refresh_tail=refresh_tail)
     return compute_rule(prices)
+
+
+def build_engine_regime(
+    regime_daily: pd.DataFrame,
+    dates,
+    long_risk=LONG_RISK,
+    short_risk=SHORT_RISK,
+) -> dict:
+    """构造传入 Position-Sizing engine.simulate() 的内置 regime 字典。
+
+    使用未移位的收盘信号 signal_cash 映到组合联合日历（外汇独有日沿用最近已确认收盘状态），
+    使 t 日收盘确认 risk off 后于 t 日收盘平多，t→t+1 无多头收益，不产生双倍滞后。
+    """
+    sig = pd.Series(regime_daily["signal_cash"]).copy()
+    sig.index = pd.to_datetime(sig.index).tz_localize(None)
+    sig = sig.eq(True)
+    union = pd.DatetimeIndex(pd.to_datetime(dates)).tz_localize(None).sort_values().unique()
+    mapped = sig.reindex(sig.index.union(union)).sort_index().ffill()
+    signal_union = mapped.reindex(union).fillna(False).astype(bool)
+    signal_union.name = "signal_cash"
+    return {
+        "signal_union": signal_union,
+        "long_risk": tuple(long_risk),
+        "short_risk": tuple(short_risk),
+    }
 
 
 def apply_overlay(weight_frame, source_frame, signal_cash, long_risk=LONG_RISK):
